@@ -21,6 +21,8 @@ methods = [
     'UNLINK', 'UNLOCK', 'VERSION-CONTROL', 'BAMBOOZLE'
 ]
 
+DANGEROUS_METHODS = ["DELETE", "COPY", "PUT", "PATCH", "UNCHECKOUT"]
+
 
 class Logger(object):
     def __init__(self, verbosity=0, quiet=False):
@@ -137,6 +139,16 @@ def get_options():
         help="Number of threads (default: 5)",
     )
     parser.add_argument(
+        "-T",
+        "--timeout",
+        dest="timeout",
+        action="store",
+        type=float,
+        default=10,
+        required=False,
+        help="Request timeout in seconds (default: 10)",
+    )
+    parser.add_argument(
         "-j",
         "--jsonfile",
         dest="jsonfile",
@@ -184,7 +196,7 @@ def get_options():
         action="store_true",
         default=False,
         required=False,
-        help="Auto accept user interactions",
+        help="Auto refuse user interactions",
     )
     options = parser.parse_args()
     return options
@@ -216,7 +228,7 @@ def urls_from_file(urls_file):
     return list(dict.fromkeys(urls))
 
 
-def methods_from_http_options(console, options, url, proxies, headers, cookies):
+def methods_from_http_options(console, options, url, proxies, headers, cookies, choices):
     options_methods = []
     logger.verbose("Pulling available methods from server with an OPTIONS request")
     try:
@@ -225,24 +237,31 @@ def methods_from_http_options(console, options, url, proxies, headers, cookies):
             proxies=proxies,
             cookies=cookies,
             headers=headers,
-            verify=options.verify
+            verify=options.verify,
+            timeout=options.timeout,
         )
     except requests.exceptions.ProxyError:
         logger.error("Invalid proxy specified ")
         raise SystemExit
+    except requests.exceptions.RequestException as e:
+        # Some WAFs only reset OPTIONS, the other verbs may still work
+        logger.warning(f"OPTIONS request to {url} failed, testing the method list anyway: {e}")
+        return options_methods
     if r.status_code == 200:
         logger.verbose("URL accepts OPTIONS")
         logger.debug(r.headers)
         if "Allow" in r.headers:
             logger.info("URL answers with a list of options: {}".format(r.headers["Allow"]))
-            if options.auto_accept:
-                include_options_methods = "y"
-            elif options.auto_refuse:
-                include_options_methods = "n"
-            else:
-                include_options_methods = console.input(
-                    "[bold orange3][?][/bold orange3] Do you want to add these methods to the test (be careful, some methods can be dangerous)? [Y/n] ")
-            if not include_options_methods.lower() == "n":
+            if "allow" not in choices:
+                if options.auto_accept:
+                    include_options_methods = "y"
+                elif options.auto_refuse:
+                    include_options_methods = "n"
+                else:
+                    include_options_methods = console.input(
+                        "[bold orange3][?][/bold orange3] Do you want to add these methods to the test (be careful, some methods can be dangerous)? [Y/n] ")
+                choices["allow"] = include_options_methods.lower() != "n"
+            if choices["allow"]:
                 for method in r.headers["Allow"].replace(" ", "").split(","):
                     if method not in options_methods:
                         logger.debug(f"Adding new method {method} to methods")
@@ -268,6 +287,7 @@ def test_method(options, url, method, proxies, cookies, headers, results):
             cookies=cookies,
             headers=headers,
             allow_redirects=options.redirect,
+            timeout=options.timeout,
             stream=True,  # this is to prevent the download of huge files, focus on the request, not on the data
         )
     except requests.exceptions.ProxyError:
@@ -350,6 +370,10 @@ def main(options, logger, console):
     else:
         headers = {}
 
+    if options.urls_file == "-" and not (options.auto_accept or options.auto_refuse):
+        logger.error("Reading URLs from stdin leaves no input for prompts, use -y or -n")
+        return 1
+
     if options.urls_file is not None:
         urls = urls_from_file(options.urls_file)
         if not urls:
@@ -362,19 +386,16 @@ def main(options, logger, console):
     if options.wordlist is not None:
         methods += methods_from_wordlist(options.wordlist)
 
-    # Answers to the dangerous methods prompt, kept so that each method is only asked once across all targets
+    # Answers to the prompts, kept so that each question is only asked once across all targets
     dangerous_methods_choices = {}
+    options_choices = {}
 
     for url in urls:
         if len(urls) > 1:
             logger.info(f"Testing {url}")
         url_results = {}
 
-        try:
-            url_methods = methods + methods_from_http_options(console, options, url, proxies, headers, cookies)
-        except requests.exceptions.RequestException as e:
-            logger.error(f"Could not reach {url}: {e}")
-            continue
+        url_methods = methods + methods_from_http_options(console, options, url, proxies, headers, cookies, options_choices)
 
         # Sort uniq
         url_methods = [m.upper() for m in url_methods]
@@ -383,7 +404,7 @@ def main(options, logger, console):
         # Filtering for dangerous methods
         filtered_methods = []
         for method in url_methods:
-            if method in ["DELETE", "COPY", "PUT", "PATCH", "UNCHECKOUT"]:
+            if method in DANGEROUS_METHODS:
                 if not options.safe:
                     if method not in dangerous_methods_choices:
                         if options.auto_accept:
@@ -401,13 +422,17 @@ def main(options, logger, console):
                         filtered_methods.append(method)
             else:
                 filtered_methods.append(method)
-        url_methods = filtered_methods[:]
-        del filtered_methods
+        url_methods = filtered_methods
 
         # Waits for all the threads to be completed
         with ThreadPoolExecutor(max_workers=max(1, min(options.threads, len(url_methods)))) as tp:
             for method in url_methods:
                 tp.submit(test_method, options, url, method, proxies, cookies, headers, url_results)
+
+        if url_methods and not url_results:
+            logger.error(f"Could not reach {url}, every request failed")
+            results[url] = {"error": "every request failed"}
+            continue
 
         # Sorting the results by method name
         url_results = {key: url_results[key] for key in sorted(url_results)}
@@ -418,9 +443,11 @@ def main(options, logger, console):
 
     # Export to JSON if specified, keeping the original format when a single URL is given
     if options.jsonfile is not None:
-        if options.urls_file is None:
-            results = results.get(options.url, {})
-        json_export(results, options.jsonfile)
+        export = results if options.urls_file is not None else results.get(options.url, {})
+        json_export(export, options.jsonfile)
+
+    if all("error" in url_results for url_results in results.values()):
+        return 1
 
 
 def cli_entry():
@@ -444,7 +471,7 @@ def cli_entry():
                 requests.packages.urllib3.contrib.pyopenssl.util.ssl_.DEFAULT_CIPHERS += ':HIGH:!DH:!aNULL'
             except AttributeError:
                 pass
-        main(options, logger, console)
+        sys.exit(main(options, logger, console))
     except KeyboardInterrupt:
         logger.info("Terminating script...")
         raise SystemExit

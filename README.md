@@ -32,7 +32,7 @@ You can find here a complete list of options :
 ```
 [~] HTTP Methods Tester, v1.1.3
 
-usage: httpmethods.py [-h] [-v] [-q] [-k] [-L] [-s] [-w WORDLIST] [-t THREADS] [-j JSONFILE] [-x PROXY] [-b COOKIES] [-H HEADERS] [-y] [-n] (-f URLS_FILE | url)
+usage: httpmethods.py [-h] [-v] [-q] [-k] [-L] [-s] [-w WORDLIST] [-t THREADS] [-j JSONFILE] [-x PROXY] [-b COOKIES] [-H HEADERS] [-T TIMEOUT] [-y] [-n] (-f URLS_FILE | url)
 
 This Python script can be used for HTTP verb tampering to bypass forbidden access, and for HTTP methods enumeration to find dangerous enabled methods like PUT 
 
@@ -52,6 +52,8 @@ optional arguments:
                         HTTP methods wordlist (default is a builtin wordlist)
   -t THREADS, --threads THREADS
                         Number of threads (default: 5)
+  -T TIMEOUT, --timeout TIMEOUT
+                        Request timeout in seconds (default: 10)
   -j JSONFILE, --jsonfile JSONFILE
                         Save results to specified JSON file.
   -x PROXY, --proxy PROXY
@@ -60,6 +62,8 @@ optional arguments:
                         Specify cookies to use in requests. (e.g., --cookies "cookie1=blah;cookie2=blah")
   -H HEADERS, --header HEADERS
                         Specify headers to use in requests. (e.g., --header "Header1: Value1" --header "Header2: Value2")
+  -y, --auto-accept     Auto accept user interactions
+  -n, --auto-refuse     Auto refuse user interactions
 ```
 
 ## Contributing
